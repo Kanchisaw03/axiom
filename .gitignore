@@ -1,0 +1,28 @@
+# Rust build outputs
+/target/
+
+# Python virtualenv and caches
+/.venv/
+**/__pycache__/
+*.pyc
+*.pyo
+
+# Local benchmark/runtime artifacts
+/*.log
+/build_output.txt
+/qemu_screen.png
+/qemu_screen.ppm
+/axiom_weights.img
+
+# Local planning artifacts
+*.resolved
+
+# Local markdown artifacts
+/AXIOM_OPUS_SINGLE_SESSION_PROMPT.md
+/benchmarks/results.md
+
+# Optional local llama.cpp assets (large binaries/models)
+/benchmarks/llama_bin/
+/benchmarks/llama_models/
+/benchmarks/llama*/
+/benchmarks/llma*/

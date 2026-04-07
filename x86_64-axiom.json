@@ -1,0 +1,7 @@
+{
+    "inherits": "x86_64-unknown-none",
+    "panic-strategy": "abort",
+    "code-model": "kernel",
+    "disable-redzone": true,
+    "features": "-mmx,+sse,+sse2,+avx,+avx2,+fma,-soft-float"
+}

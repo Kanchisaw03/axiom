@@ -1,0 +1,25 @@
+Script started on 2026-03-31 16:13:59+00:00 [COMMAND="env" TERM="xterm-256color" TTY="/dev/pts/0" COLUMNS="83" LINES="15"]
+SHELL=/bin/bash
+WSL2_GUI_APPS_ENABLED=1
+WSL_DISTRO_NAME=Ubuntu
+NAME=DINESH
+PWD=/mnt/c/Users/kanch/Desktop/axiom
+LOGNAME=kanchi
+HOME=/home/kanchi
+LANG=C.UTF-8
+WSL_INTEROP=/run/WSL/278_interop
+WAYLAND_DISPLAY=wayland-0
+TERM=xterm-256color
+USER=kanchi
+DISPLAY=:0
+SHLVL=0
+XDG_RUNTIME_DIR=/run/user/1000/
+WSLENV=
+XDG_DATA_DIRS=/usr/local/share:/usr/share:/var/lib/snapd/desktop
+PATH=/home/kanchi/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/usr/lib/wsl/lib:/mnt/c/Users/kanch/AppData/Roaming/Code/User/globalStorage/github.copilot-chat/debugCommand:/mnt/c/Users/kanch/AppData/Roaming/Code/User/globalStorage/github.copilot-chat/copilotCli:/mnt/c/Users/kanch/AppData/Local/Programs/Microsoft VS Code:/mnt/c/WINDOWS/system32:/mnt/c/WINDOWS:/mnt/c/WINDOWS/System32/Wbem:/mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0/:/mnt/c/WINDOWS/System32/OpenSSH/:/mnt/c/Program Files/dotnet/:/mnt/c/Program Files/Git/cmd:/mnt/c/Program Files/nodejs/:/mnt/c/Users/kanch/AppData/Local/Programs/cursor/resources/app/bin:/mnt/c/Program Files/Docker/Docker/resources/bin:/mnt/c/Program Files (x86)/Google/Cloud SDK/google-cloud-sdk/bin:/mnt/c/Program Files/cursor/resources/app/bin:/mnt/c/Program Files (x86)/cloudflared/:/mnt/c/Program Files/Graphviz/bin:/mnt/c/Users/kanch/AppData/Roaming/Code/User/globalStorage/github.copilot-chat/debugCommand:/mnt/c/Users/kanch/AppData/Roaming/Code/User/globalStorage/github.copilot-chat/copilotCli:/mnt/c/Program Files/Common Files/Oracle/Java/javapath:/mnt/c/Users/kanch/AppData/Roaming/Code/User/globalStorage/github.copilot-chat/debugCommand:/mnt/c/Users/kanch/AppData/Roaming/Code/User/globalStorage/github.copilot-chat/copilotCli:/mnt/c/Users/kanch/scoop/apps/postgresql/current/bin:/mnt/c/Users/kanch/scoop/shims:/mnt/c/Users/kanch/AppData/Local/Programs/Trae/bin:/mnt/c/Users/kanch/AppData/Local/Programs/Python/Python:/mnt/c/Users/kanch/.cargo/bin:/mnt/c/Users/kanch/AppData/Roaming/npm:/mnt/c/Users/kanch/Downloads/nasm:/mnt/c/mingw64/bin:/mnt/c/Users/kanch/AppData/Local/Programs/Microsoft VS Code/bin:/mnt/c/Users/kanch/AppData/Local/Programs/Antigravity/bin:/mnt/c/Users/kanch/AppData/Local/Python/bin:/mnt/c/Program Files/qemu:/mnt/c/Users/kanch/.vscode/extensions/ms-python.debugpy-2025.18.0-win32-x64/bundled/scripts/noConfigScripts:/snap/bin
+DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
+HOSTTYPE=x86_64
+PULSE_SERVER=unix:/mnt/wslg/PulseServer
+_=/usr/bin/env
+
+Script done on 2026-03-31 16:13:59+00:00 [COMMAND_EXIT_CODE="0"]

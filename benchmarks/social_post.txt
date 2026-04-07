@@ -1,0 +1,13 @@
+AXIOM vs llama.cpp benchmark update:
+- Profile: release
+- Mean TPS: AXIOM 0.139 vs llama.cpp 22.700 (0.006x)
+- TTFT: AXIOM 14025.0 ms vs llama.cpp 44.1 ms (0.003x lower)
+- Inter-token latency: AXIOM 4895.0 ms vs llama.cpp 44.1 ms (0.009x lower)
+
+Methodology:
+- Same model and prompt
+- Same token count and run count
+- Raw logs + commands published
+
+Takeaway:
+- Kernel-level inference stack is improving, but optimization work is ongoing.
