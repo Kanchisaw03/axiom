@@ -294,16 +294,28 @@ unsafe fn matmul_vec_pair_q4_rowmajor_scalar(
     let groups_per_row = n / 32;
     let row_bytes = groups_per_row * 20;
 
-    for row in 0..k {
-        let a_val = core::ptr::read(a.add(row));
-        if a_val == 0.0 {
-            continue;
+    // Group-major accumulation keeps each output group hot in registers/stack
+    // and avoids reloading/storing output values for every input row.
+    for g in group_start..group_end {
+        let out_base_a = out_a.add(g * 32);
+        let out_base_b = out_b.add(g * 32);
+
+        let mut acc_a = [0.0_f32; 32];
+        let mut acc_b = [0.0_f32; 32];
+        for i in 0..32 {
+            core::ptr::write(acc_a.as_mut_ptr().add(i), core::ptr::read(out_base_a.add(i)));
+            core::ptr::write(acc_b.as_mut_ptr().add(i), core::ptr::read(out_base_b.add(i)));
         }
 
-        let mut group_ptr_a = wa_q4.add(row * row_bytes + group_start * 20);
-        let mut group_ptr_b = wb_q4.add(row * row_bytes + group_start * 20);
+        for row in 0..k {
+            let a_val = core::ptr::read(a.add(row));
+            if a_val == 0.0 {
+                continue;
+            }
 
-        for g in group_start..group_end {
+            let group_ptr_a = wa_q4.add(row * row_bytes + g * 20);
+            let group_ptr_b = wb_q4.add(row * row_bytes + g * 20);
+
             let scale_a = core::ptr::read_unaligned(group_ptr_a as *const f32);
             let scale_b = core::ptr::read_unaligned(group_ptr_b as *const f32);
             let scaled_a = a_val * scale_a;
@@ -319,8 +331,6 @@ unsafe fn matmul_vec_pair_q4_rowmajor_scalar(
 
             let data_ptr_a = group_ptr_a.add(4);
             let data_ptr_b = group_ptr_b.add(4);
-            let out_base_a = out_a.add(g * 32);
-            let out_base_b = out_b.add(g * 32);
 
             for byte_idx in 0..16 {
                 let packed_a = core::ptr::read(data_ptr_a.add(byte_idx));
@@ -338,19 +348,21 @@ unsafe fn matmul_vec_pair_q4_rowmajor_scalar(
                 let low_b = core::ptr::read(lut_b.as_ptr().add(low_idx_b));
                 let high_b = core::ptr::read(lut_b.as_ptr().add(high_idx_b));
 
-                let cur_a0 = core::ptr::read(out_base_a.add(idx0));
-                let cur_a1 = core::ptr::read(out_base_a.add(idx0 + 1));
-                let cur_b0 = core::ptr::read(out_base_b.add(idx0));
-                let cur_b1 = core::ptr::read(out_base_b.add(idx0 + 1));
+                let cur_a0 = core::ptr::read(acc_a.as_ptr().add(idx0));
+                let cur_a1 = core::ptr::read(acc_a.as_ptr().add(idx0 + 1));
+                let cur_b0 = core::ptr::read(acc_b.as_ptr().add(idx0));
+                let cur_b1 = core::ptr::read(acc_b.as_ptr().add(idx0 + 1));
 
-                core::ptr::write(out_base_a.add(idx0), cur_a0 + low_a);
-                core::ptr::write(out_base_a.add(idx0 + 1), cur_a1 + high_a);
-                core::ptr::write(out_base_b.add(idx0), cur_b0 + low_b);
-                core::ptr::write(out_base_b.add(idx0 + 1), cur_b1 + high_b);
+                core::ptr::write(acc_a.as_mut_ptr().add(idx0), cur_a0 + low_a);
+                core::ptr::write(acc_a.as_mut_ptr().add(idx0 + 1), cur_a1 + high_a);
+                core::ptr::write(acc_b.as_mut_ptr().add(idx0), cur_b0 + low_b);
+                core::ptr::write(acc_b.as_mut_ptr().add(idx0 + 1), cur_b1 + high_b);
             }
+        }
 
-            group_ptr_a = group_ptr_a.add(20);
-            group_ptr_b = group_ptr_b.add(20);
+        for i in 0..32 {
+            core::ptr::write(out_base_a.add(i), core::ptr::read(acc_a.as_ptr().add(i)));
+            core::ptr::write(out_base_b.add(i), core::ptr::read(acc_b.as_ptr().add(i)));
         }
     }
 }
@@ -379,8 +391,7 @@ unsafe fn matmul_vec_q4_rowmajor_avx2(
         for g in group_start..group_end {
             let scale = core::ptr::read_unaligned(group_ptr as *const f32);
             let scaled = a_val * scale;
-            let q = decode_q4_group_f32x4_avx2(group_ptr.add(4));
-            accumulate_q4_group_avx2(c.add(g * 32), &q, scaled);
+            accumulate_q4_group_packed_avx2(c.add(g * 32), group_ptr.add(4), scaled);
             group_ptr = group_ptr.add(20);
         }
     }
@@ -414,11 +425,9 @@ unsafe fn matmul_vec_pair_q4_rowmajor_avx2(
         for g in group_start..group_end {
             let scale_a = core::ptr::read_unaligned(group_ptr_a as *const f32);
             let scale_b = core::ptr::read_unaligned(group_ptr_b as *const f32);
-            let q_a = decode_q4_group_f32x4_avx2(group_ptr_a.add(4));
-            let q_b = decode_q4_group_f32x4_avx2(group_ptr_b.add(4));
 
-            accumulate_q4_group_avx2(out_a.add(g * 32), &q_a, a_val * scale_a);
-            accumulate_q4_group_avx2(out_b.add(g * 32), &q_b, a_val * scale_b);
+            accumulate_q4_group_packed_avx2(out_a.add(g * 32), group_ptr_a.add(4), a_val * scale_a);
+            accumulate_q4_group_packed_avx2(out_b.add(g * 32), group_ptr_b.add(4), a_val * scale_b);
 
             group_ptr_a = group_ptr_a.add(20);
             group_ptr_b = group_ptr_b.add(20);
@@ -428,11 +437,17 @@ unsafe fn matmul_vec_pair_q4_rowmajor_avx2(
 
 #[cfg(target_feature = "avx2")]
 #[inline(always)]
-unsafe fn decode_q4_group_f32x4_avx2(data_ptr: *const u8) -> [core::arch::x86_64::__m256; 4] {
+unsafe fn accumulate_q4_group_packed_avx2(
+    out_base: *mut f32,
+    data_ptr: *const u8,
+    scaled: f32,
+) {
     use core::arch::x86_64::*;
 
     let packed = _mm_loadu_si128(data_ptr as *const __m128i);
     let nibble_mask = _mm_set1_epi8(0x0F);
+    let signed_bias = _mm256_set1_epi16(8);
+    let scale_v = _mm256_set1_ps(scaled);
 
     let low = _mm_and_si128(packed, nibble_mask);
     let high = _mm_and_si128(_mm_srli_epi16(packed, 4), nibble_mask);
@@ -440,46 +455,26 @@ unsafe fn decode_q4_group_f32x4_avx2(data_ptr: *const u8) -> [core::arch::x86_64
     let interleaved0 = _mm_unpacklo_epi8(low, high);
     let interleaved1 = _mm_unpackhi_epi8(low, high);
 
-    let signed_bias = _mm_set1_epi8(8);
-    let signed0 = _mm_sub_epi8(interleaved0, signed_bias);
-    let signed1 = _mm_sub_epi8(interleaved1, signed_bias);
+    let u16_0 = _mm256_cvtepu8_epi16(interleaved0);
+    let u16_1 = _mm256_cvtepu8_epi16(interleaved1);
 
-    let s16_0 = _mm256_cvtepi8_epi16(signed0);
-    let s16_1 = _mm256_cvtepi8_epi16(signed1);
+    let s16_0 = _mm256_sub_epi16(u16_0, signed_bias);
+    let s16_1 = _mm256_sub_epi16(u16_1, signed_bias);
 
-    let s32_0 = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(s16_0));
-    let s32_1 = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(s16_0, 1));
-    let s32_2 = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(s16_1));
-    let s32_3 = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(s16_1, 1));
-
-    [
-        _mm256_cvtepi32_ps(s32_0),
-        _mm256_cvtepi32_ps(s32_1),
-        _mm256_cvtepi32_ps(s32_2),
-        _mm256_cvtepi32_ps(s32_3),
-    ]
-}
-
-#[cfg(target_feature = "avx2")]
-#[inline(always)]
-unsafe fn accumulate_q4_group_avx2(
-    out_base: *mut f32,
-    q_vals: &[core::arch::x86_64::__m256; 4],
-    scaled: f32,
-) {
-    use core::arch::x86_64::*;
-
-    let scale_v = _mm256_set1_ps(scaled);
+    let q0 = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(s16_0)));
+    let q1 = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_extracti128_si256(s16_0, 1)));
+    let q2 = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(s16_1)));
+    let q3 = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_extracti128_si256(s16_1, 1)));
 
     let acc0 = _mm256_loadu_ps(out_base);
     let acc1 = _mm256_loadu_ps(out_base.add(8));
     let acc2 = _mm256_loadu_ps(out_base.add(16));
     let acc3 = _mm256_loadu_ps(out_base.add(24));
 
-    let out0 = _mm256_add_ps(acc0, _mm256_mul_ps(q_vals[0], scale_v));
-    let out1 = _mm256_add_ps(acc1, _mm256_mul_ps(q_vals[1], scale_v));
-    let out2 = _mm256_add_ps(acc2, _mm256_mul_ps(q_vals[2], scale_v));
-    let out3 = _mm256_add_ps(acc3, _mm256_mul_ps(q_vals[3], scale_v));
+    let out0 = _mm256_fmadd_ps(q0, scale_v, acc0);
+    let out1 = _mm256_fmadd_ps(q1, scale_v, acc1);
+    let out2 = _mm256_fmadd_ps(q2, scale_v, acc2);
+    let out3 = _mm256_fmadd_ps(q3, scale_v, acc3);
 
     _mm256_storeu_ps(out_base, out0);
     _mm256_storeu_ps(out_base.add(8), out1);

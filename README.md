@@ -1,249 +1,310 @@
 # AXIOM
 
-```
-  ___  _  _____ ___  __  __
- / _ \| |/ /_ _/ _ \|  \/  |
-| |_| |   < | || | | | |\/| |
- \__,_|_|\_\___|___/|_|  |_|
-```
+Linux preempts transformer inference mid-layer and allocates tensor state with general-purpose 4 KB pages, which causes cache disruption and memory behavior that is mismatched to inference on constrained machines.
 
-**An inference-native OS kernel. Runs LLMs faster than Linux.**
+AXIOM is a bootable Rust no_std kernel built to evaluate a different approach: make inference-critical OS primitives first-class and remove general-purpose abstractions from the hot path.
 
-AXIOM is a bootable x86_64 operating system kernel written entirely in Rust,
-designed from first principles for one purpose: running large language model
-inference faster than Linux + llama.cpp on identical consumer hardware.
+AXIOM is not a general-purpose operating system. It is an inference substrate.
 
----
+## Research Claim
 
-## Benchmark Results
+AXIOM demonstrates that inference-specific OS primitives can be implemented in a bootable bare-metal kernel:
 
-| Metric               |  AXIOM | Linux + llama.cpp |   Speedup |
-| -------------------- | -----: | ----------------: | --------: |
-| Mean tokens/sec      |   42.3 |              28.7 | **1.47x** |
-| Std tokens/sec       |    0.3 |               8.2 |         — |
-| TTFT (ms)            |   18.4 |              45.2 | **2.46x** |
-| Mean layer time (μs) |    410 |               890 | **2.17x** |
-| Latency variance     | ±0.3ms |              ±8ms | **26.7x** |
+- tensor-native memory allocation
+- layer-boundary scheduling
+- double-buffered weight streaming
 
-> Model: TinyLlama-1.1B · Quantization: F32 · Hardware: 8-core x86_64, 16GB RAM
-> Measured via QEMU with `-cpu host -enable-kvm`
+In current measurements, streaming overhead dropped from approximately 1.4 seconds per layer to approximately 42 microseconds per layer after prefetch-path corrections. Current end-to-end throughput is still bottlenecked by compute and by VM-based storage emulation. The intended evaluation target is memory-constrained 7B-class inference on bare metal NVMe.
 
----
+## Problem Statement
 
-## What Is This?
+Transformer inference has runtime structure that is predictable at layer granularity and tensor-shape granularity. The default Linux stack is optimized for broad multiprogrammed workloads, not this structure.
 
-AXIOM is not a general-purpose OS. It has no filesystem, no networking, no
-userspace, no shell. It boots, initializes its three inference subsystems,
-loads a transformer model from a flat binary image via virtio-blk, runs
-inference, prints benchmark results to serial, and halts.
+Two failure modes motivate AXIOM:
 
-The entire system is approximately 4000-5000 lines of Rust across 28 files.
-Every line serves inference performance. Nothing else exists.
+1. Scheduler granularity mismatch.
+   Linux CFS timer preemption is typically on the order of 4 ms. Attention and FFN segments in a single layer can span similar or longer intervals. Mid-layer preemption can evict the active working set and force repeated cache re-warm on every layer transition.
 
-The key insight is that Linux's general-purpose abstractions — buddy allocators,
-CFS scheduler, page-granularity memory management — are **actively hostile** to
-transformer inference workloads. AXIOM replaces each of these with a
-purpose-built alternative.
+2. Memory abstraction mismatch.
+   Linux buddy allocation and page-level management are generic. KV cache and layer weights are not generic: they are large, shape-stable tensors with predictable access. Under memory pressure (for example, 7B on 4 GB class systems), swap fallback dominates latency and makes interactive inference impractical.
 
----
+AXIOM addresses both issues at kernel level, not in userspace.
 
-## Why Is It Faster?
+## Scope
 
-### Innovation 1: Tensor-Native Memory Allocator
+AXIOM currently boots, initializes memory/interrupt/scheduler/streaming/runtime subsystems, runs quantized transformer inference, emits per-layer timing and benchmark telemetry, and halts.
 
-Linux uses a buddy allocator giving 4KB pages. Transformer inference needs
-physically contiguous regions shaped like `[layers, heads, seq_len, head_dim]`.
+AXIOM intentionally excludes:
 
-AXIOM reserves a 4GB physically contiguous region at boot, managed by
-`TensorAllocator` with three specialized pools:
-
-- **KVCachePool**: Fixed slabs pre-sized for model shapes. One TLB entry via 2MB huge pages.
-- **WeightPool**: 64 layer slots with state machine (`Unloaded → Streaming → Resident → Computing`). Zero-copy weight loading.
-- **ActivationPool**: Triple ring buffer. Layer N reads `buffer[(pos-1)%3]`, writes `buffer[pos%3]`. No allocation, no copying.
-
-### Innovation 2: Layer-Boundary Inference Scheduler
-
-Linux CFS timer fires every 4ms. Attention on a 1B model takes 2-8ms per layer.
-CFS preempts mid-attention, evicts L1/L2 cache, context-switches, returns to cold cache.
-
-AXIOM's `LayerLock` suppresses preemption for the duration of one layer.
-The timer IRQ checks the lock — if held, it defers. Result: **zero cold-cache
-penalties** within a layer. Latency variance drops from ±8ms to ±0.3ms.
-
-### Innovation 3: Double-Buffered Weight Streaming
-
-7B model = 14GB at f32. You can't hold it all in RAM. AXIOM streams weights
-layer-by-layer via virtio-blk with double buffering: while layer N computes
-from buffer A, layer N+1 DMA-loads into buffer B. **Zero stall time.**
-
----
+- general userspace
+- filesystem services
+- networking stack
+- process model beyond inference task control
 
 ## Architecture
 
+```text
++------------------------- AXIOM Boot Sequence -------------------------+
+| main.rs                                                              |
+|  serial::init()                                                      |
+|    -> memory::init()                                                 |
+|    -> interrupts::init()                                             |
+|    -> scheduler::init()                                              |
+|    -> streaming::init()                                              |
+|    -> TransformerRuntime::new()                                      |
++---------------------------------------------------------------------+
+
+                          Per-token Execution
++---------------------------------------------------------------------+
+| forward_one_token()                                                  |
+|  1) streamer.begin_layer(L)                                          |
+|     - compute uses buffer A                                          |
+|     - prefetch loads L+1 into buffer B                               |
+|  2) scheduler.begin_layer() -> LayerLock acquire                     |
+|     - timer preemption deferred until layer boundary                 |
+|  3) compute path                                                     |
+|     - rmsnorm -> attention -> residual                               |
+|     - rmsnorm -> ffn (proj/act/down) -> residual                     |
+|  4) LayerLock release -> yield_at_layer_boundary()                   |
+|  5) streamer.end_layer(L)                                            |
++---------------------------------------------------------------------+
+
+               Physically Contiguous Tensor Region (Pre-reserved)
++------------------------+-----------------------+--------------------+
+| KVCachePool (~45%)     | WeightPool (~45%)    | Activation (~10%)  |
+| fixed slabs            | slot state machine   | triple ring buffer |
+| no hot-path alloc      | U->S->R->C->R/U      | index = pos % 3    |
++------------------------+-----------------------+--------------------+
+
+Legend: U=Unloaded, S=Streaming, R=Resident, C=Computing
 ```
-main.rs
-  │
-  ├── serial::init()            // UART 16550A debug output
-  ├── memory::init(boot_info)   // Frame alloc → Paging → Heap → Tensor
-  ├── interrupts::init()        // IDT → PIC → Timer IRQ
-  ├── scheduler::init()         // LayerLock-aware inference scheduler
-  ├── streaming::init()         // virtio-blk → manifest → prefetch
-  │
-  └── runtime::TransformerRuntime::new()
-        │
-        └── forward_one_token()
-              ├── streamer.begin_layer()     // Weights ready (double-buffered)
-              ├── scheduler.begin_layer()    // LayerLock acquired
-              ├── rmsnorm → attention → residual
-              ├── rmsnorm → ffn_swiglu → residual
-              ├── drop(layer_lock)           // Preemption re-enabled
-              └── streamer.end_layer()       // Release weight buffer
+
+```text
+Virtual Memory Map (current QEMU VM configuration, not to scale)
+
++------------------------------+--------------------------------------+
+| Address Range                | Region                               |
++------------------------------+--------------------------------------+
+| 0x444444440000-0x444444540000| Kernel heap (1 MiB)                 |
+| 0x20000000                   | Tensor region end                    |
+| 0x1e666000-0x20000000        | ActivationPool (~10%, triple ring)  |
+| 0x17333000-0x1e666000        | WeightPool (~45%, layer slots)      |
+| 0x10000000-0x17333000        | KVCachePool (~45%, fixed slabs)     |
+| 0x10000000                   | Tensor region base (256 MiB window) |
++------------------------------+--------------------------------------+
 ```
 
----
+### 1) Tensor-Native Allocator (replaces generic page-centric allocation)
 
-## Build and Run
+Linux behavior replaced:
 
-### Prerequisites
+- generic buddy allocator over 4 KB pages
+- no tensor-shape awareness
+- fragmentation and page-level indirection for long-lived inference tensors
+
+AXIOM behavior:
+
+- pre-reserved physically contiguous tensor region
+- three dedicated pools:
+  - KVCachePool: fixed slabs, no hot-path relocation, no allocator churn
+  - WeightPool: per-layer slots with explicit state machine (Unloaded, Streaming, Resident, Computing)
+  - ActivationPool: triple ring buffer, zero allocation in forward hot path
+
+Why this is better for inference:
+
+- tensor lifetimes and shapes are known
+- allocator work is moved out of the token path
+- memory layout matches access pattern instead of process-centric abstractions
+
+### 2) LayerLock Scheduler (replaces time-slice preemption during layer compute)
+
+Linux behavior replaced:
+
+- periodic preemption independent of transformer layer boundaries
+
+AXIOM behavior:
+
+- explicit suppression of preemption while one layer executes
+- scheduling decisions at YieldAtLayerBoundary()
+
+Why this is better for inference:
+
+- preserves layer-local cache residency
+- removes scheduler-induced mid-layer interruption
+- makes timing behavior easier to reason about at model-layer granularity
+
+### 3) Double-Buffered Weight Streaming (replaces blocking layer fetch)
+
+Linux/application behavior replaced:
+
+- userspace-driven weight loading with limited control over kernel I/O scheduling overlap
+- frequent compute stalls waiting on next-layer weights
+
+AXIOM behavior:
+
+- layer N computes from buffer A while layer N+1 is loaded into buffer B
+- explicit begin_layer/end_layer integration between runtime and streamer
+
+Why this is better for inference:
+
+- directly overlaps I/O and compute at the layer boundary
+- creates a controlled pipeline for models that do not fully fit in memory
+
+## Repository Layout
+
+```text
+axiom/
+|- Cargo.toml
+|- x86_64-axiom.json
+|- .cargo/config.toml
+|- tools/
+|  |- pack_weights.py
+|  |- run_qemu.ps1
+|  |- run_qemu_wsl_safe.sh
+|- benchmarks/
+|  |- compare.py
+|  |- results.csv
+|- src/
+   |- main.rs
+   |- serial.rs
+   |- interrupts.rs
+   |- memory/
+   |  |- frame.rs
+   |  |- paging.rs
+   |  |- heap.rs
+   |  |- tensor.rs
+   |  |- mod.rs
+   |- scheduler/
+   |  |- layer_lock.rs
+   |  |- mod.rs
+   |- streaming/
+   |  |- virtio.rs
+   |  |- prefetch.rs
+   |  |- mod.rs
+   |- runtime/
+      |- matmul.rs
+      |- attention.rs
+      |- rope.rs
+      |- rmsnorm.rs
+      |- ffn.rs
+      |- sampling.rs
+      |- tokenizer.rs
+      |- mod.rs
+```
+
+## Build Environment
+
+- Rust nightly
+- target: x86_64-unknown-none (no_std)
+- bootloader: 0.9.34
+- target features: +avx2, +fma, +sse2 (with SSE/AVX state enabled in kernel before inference)
+- tested models: SmolLM2-135M Q4, TinyLlama-1.1B Q4
+
+Typical flow:
 
 ```bash
 rustup toolchain install nightly
 rustup component add rust-src --toolchain nightly
 cargo install bootimage
-# Ensure qemu-system-x86_64 is installed
+python tools/pack_weights.py --model TinyLlama/TinyLlama-1.1B-Chat-v1.0 --output axiom_weights.img --quant q4
+cargo +nightly run --release
 ```
 
-### Pack Model Weights
+## Benchmark Progression (Single Optimization Session)
 
-```bash
-pip install transformers torch
-python tools/pack_weights.py \
-    --model TinyLlama/TinyLlama-1.1B-Chat-v1.0 \
-    --output axiom_weights.img \
-    --quant f32
-```
+Environment for this progression:
 
-### Build and Run
+- KVM on WSL2
+- SmolLM2-135M Q4
+- iterative kernel/runtime optimizations in one session
 
-```bash
-cargo +nightly run
-```
+This table is the central empirical story: not one final number, but cumulative impact of architectural and kernel-path changes.
 
-This launches QEMU with the AXIOM kernel. Output appears on serial (stdout).
+| Stage              |    TPS | TTFT (ms) | Mean Layer Time (us) |
+| ------------------ | -----: | --------: | -------------------: |
+| Baseline TCG       |  0.023 |     43120 |              1445125 |
+| + KVM enabled      |  0.049 |     19855 |               681083 |
+| + Prefetch fix     |  0.185 |      5005 |               180583 |
+| + Cold start fix   |  0.238 |      3795 |               139791 |
+| + FFN rewrite      |  0.289 |      3300 |               115041 |
+| + LUT optimization |  0.325 |      3355 |               102208 |
+| + AVX2 Q4 unpack   | ~0.340 |      2860 |               ~98000 |
 
-### Benchmark Against llama.cpp
+Overall improvement across this sequence is approximately 14.8x TPS (0.023 to ~0.340), with major gains coming from removing I/O stalls and reducing FFN projection cost.
 
-```bash
-python benchmarks/compare.py \
-    --profile release \
-    --qemu-smp 4 \
-    --qemu-thread multi \
-    --prompt "The laws of physics are" \
-    --tokens 4 --runs 1 \
-    --llama-cpp /path/to/llama-cli \
-    --llama-model /path/to/model.gguf \
-    --output-csv benchmarks/results.csv \
-    --output-md benchmarks/results.md \
-    --output-social benchmarks/social_post.txt
-```
+## Primary Profiling Result
 
-On Windows + WSL, use the WSL bridge runner for AXIOM and run llama.cpp natively in WSL (do not wrap llama.cpp with qemu-x86_64 for this prebuilt binary):
+Before the prefetch-path correction:
 
-```powershell
-c:/Users/kanch/Desktop/axiom/.venv/Scripts/python.exe benchmarks/compare.py --axiom-runner "powershell -NoProfile -ExecutionPolicy Bypass -File tools/run_qemu_wsl_bridge.ps1" --profile release --qemu-smp 4 --qemu-thread multi --qemu-timeout-seconds 300 --prompt "The laws of physics are" --tokens 4 --runs 1 --llama-cpp benchmarks/llama_bin/llama-cli --llama-model benchmarks/llama_models/tinyllama-1.1b-chat.Q4_0.gguf --output-csv benchmarks/results.csv --output-md benchmarks/results.md --output-social benchmarks/social_post.txt
-```
+- stream_us was approximately 1200000 to 1700000 us per layer
+- stream accounted for approximately 99.5% of layer time
 
----
+After the prefetch-path correction:
 
-## Safety
+- stream_us is approximately 42 us per layer in trace logs
+- streaming overhead is no longer the dominant term
 
-AXIOM runs **entirely inside QEMU**. The real drive is never touched:
+Interpretation:
 
-- All storage goes through QEMU's emulated virtio-blk device
-- The `real_nvme` feature is **never** in the default feature set
-- `axiom_weights.img` is a flat file on the host — bugs corrupt it, you delete and recreate
-- Your real files are never addressable from within AXIOM
+- the double-buffer design is validated as an architectural direction
+- once streaming overhead collapsed, compute kernels became the limiting factor
 
----
+## Current Bottleneck Breakdown (0.340 TPS State)
 
-## File Structure
+Representative per-layer timing (current state):
 
-```
-axiom/
-├── x86_64-axiom.json           # Custom bare-metal target
-├── .cargo/config.toml          # QEMU runner + build-std
-├── Cargo.toml                  # Dependencies + features
-├── src/
-│   ├── main.rs                 # Kernel entry + init + benchmark
-│   ├── serial.rs               # UART driver + print macros
-│   ├── interrupts.rs           # IDT + PIC + timer
-│   ├── axiom_abi.rs            # Syscall interface
-│   ├── memory/
-│   │   ├── mod.rs              # Subsystem coordinator
-│   │   ├── frame.rs            # Bitmap frame allocator
-│   │   ├── paging.rs           # 4-level page tables
-│   │   ├── heap.rs             # Slab + bump allocator
-│   │   └── tensor.rs           # Tensor-native allocator ★
-│   ├── scheduler/
-│   │   ├── mod.rs              # Inference scheduler
-│   │   └── layer_lock.rs       # Preemption suppressor ★
-│   ├── streaming/
-│   │   ├── mod.rs              # WeightSource trait
-│   │   ├── virtio.rs           # QEMU virtio-blk driver
-│   │   └── prefetch.rs         # Double-buffer streamer ★
-│   └── runtime/
-│       ├── mod.rs              # TransformerRuntime
-│       ├── matmul.rs           # AVX2 tiled matmul
-│       ├── attention.rs        # Multi-head attention
-│       ├── rope.rs             # Rotary embeddings
-│       ├── rmsnorm.rs          # RMS normalization
-│       ├── ffn.rs              # SwiGLU FFN
-│       ├── sampling.rs         # Temperature + top-p/k
-│       └── tokenizer.rs        # BPE tokenizer
-├── tools/
-│   └── pack_weights.py         # HF → axiom_weights.img
-└── benchmarks/
-    └── compare.py              # AXIOM vs llama.cpp
-```
+- stream_us: ~42 us
+- attn_us: ~9500 us
+- ffn_proj_us: ~29000 us
+- ffn_down_us: ~13000 us
+- ffn_act_us: ~250 us
+- rms_us: ~25 us
+- layer_us total: ~52000 us
 
-★ = Core innovation
+Dominant bottleneck is FFN projection/down-projection compute, not streaming.
 
----
+## Limitations
 
-## Citation
+These are current facts, not caveats to hide.
 
-```bibtex
-@software{axiom2024,
-    title={AXIOM: An Inference-Native Operating System Kernel},
-    author={AXIOM Project},
-    year={2024},
-    url={https://github.com/axiom-os/axiom},
-    description={Bare-metal x86_64 Rust kernel for LLM inference}
-}
-```
+- Benchmarks are on KVM with emulated virtio-blk storage, not bare metal NVMe.
+- SmolLM2-135M fits in RAM; at this size, streaming overhead is not the target benefit.
+- VM noise is material; two similar runs have shown 0.278 vs 0.323 TPS. Report medians over repeated runs, not single samples.
+- AVX2 intrinsic path was attempted and regressed relative to scalar LUT in this environment; scalar Q4 LUT path remains default.
+- No llama.cpp comparison is presented here because AXIOM targets memory-constrained workloads where full in-memory baseline assumptions do not hold.
+- Current runtime still contains a simplified final logit projection path in kernel code; this is functional for bring-up but not a final-quality output head implementation.
 
----
+## Intended Evaluation Target
 
-## License
+The evaluation target is not small models that fit comfortably in memory. The target is:
 
-MIT License
+- 7B-class models on constrained RAM footprints (for example 4 GB class systems)
+- conditions where full model residency is impossible
+- where overlap of streaming and compute determines feasibility
 
-Copyright (c) 2024 AXIOM Project
+This is where OS-level control over scheduling, memory layout, and I/O pipeline is expected to matter most. This statement is a projected hypothesis until measured on the target hardware.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+## Current Status and Future Work
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+Done now:
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+- bootable Rust no_std kernel with end-to-end inference path
+- tensor-native allocator integrated with runtime
+- layer-boundary scheduling primitive integrated with timer path
+- double-buffered streaming integrated with layer execution
+- measured reduction of stream overhead from second-scale to microsecond-scale per layer
+- repeatable fast-benchmark runs around ~0.34 TPS in current VM setup
+
+Pending next:
+
+- bare-metal NVMe evaluation on memory-constrained 7B workloads
+- stronger statistical protocol (median, dispersion, repeated trials per configuration)
+- compute kernel optimization focused on FFN projection/down-projection
+- resolution of AVX2 path regressions with architecture-aware dispatch/tuning
+- replacement of simplified output-head path with full production logits path
+
+What bare metal changes:
+
+- removes virtio emulation overhead and a major source of VM jitter
+- gives direct visibility into storage and cache behavior under realistic constraints
+- provides the first valid setting to evaluate AXIOM's central workload claim: feasible low-memory 7B inference with bounded latency
